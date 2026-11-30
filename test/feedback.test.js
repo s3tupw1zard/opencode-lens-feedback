@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadOptions, parseOptions, extractFindings, extractDiscoveredFindings, renderAdvice, createFeedback, setupFeedback } from "../src/feedback.js";
+import { loadOptions, parseOptions, extractFindings, extractDiscoveredFindings, renderAdvice, createFeedback, createTurnFeedback, observe, setupFeedback } from "../src/feedback.js";
 
 const options = {baseUrl:"https://lens.example.test", investigations:["one"], allowOpenFindings:true};
 const fixture = (extra = {}) => ({id:"f1", status:"open", priority:"high", suggestion:"Prefer targeted tests before running the full suite.", evidence:[{quote:"DO NOT INJECT RAW TRACE"}], ...extra});
@@ -45,12 +45,12 @@ test("fail open and retry backoff", async () => {
   assert.equal(calls,1);
   clock=60001; await service.adviceFor("build"); assert.equal(calls,2);
 });
-test("context hook injects only once per payload; no extra hooks",async()=>{
+test("context hook injects only once per payload; prompt and context hooks",async()=>{
   let hook, count=0;
-  await setupFeedback({options,session:{hook:async(name,fn)=>{assert.equal(name,"context");hook=fn;count++;}}},{env:{LENS_FEEDBACK_API_KEY:"test"},fetchImpl:async()=>response(fixture())});
+  await setupFeedback({options,session:{hook:async(name,fn)=>{if(name==="context")hook=fn;count++;}}},{env:{LENS_FEEDBACK_API_KEY:"test"},fetchImpl:async()=>response(fixture())});
   const event={agent:"build",system:[{type:"text",text:"Existing instructions"}]};
   await hook(event); await hook(event);
-  assert.equal(count,1); assert.equal(event.system.length,2);
+  assert.equal(count,2); assert.equal(event.system.length,2);
   assert.equal(event.system[0].text,"Existing instructions");
 });
 test("disabled and invalid configurations do not register hooks",async()=>{
@@ -150,7 +150,7 @@ test("standalone JSON loads at default XDG path without inline options", async t
   const options=await loadOptions(undefined,f.env);
   assert.deepEqual(options,automatic);
   let hook;
-  await setupFeedback({session:{hook:async(name,fn)=>{assert.equal(name,"context");hook=fn;}}},{
+  await setupFeedback({session:{hook:async(name,fn)=>{if(name==="context")hook=fn;}}},{
     env:f.env,fetchImpl:async(url)=>{assert.equal(url,"https://lens.example.test/lens");return {ok:true,json:async()=>({lenses:[lens("one",{agent_name:"opencode"})]})};}
   });
   const event={agent:"build",system:[]};
@@ -187,4 +187,109 @@ test("bad JSON, non-object JSON and credentials in file disable feedback",async 
     });
     assert.equal(warnings,1);
   }
+});
+
+
+test("projects and agents are conjunctive; unknown project fails closed", async()=>{
+  const cfg=parseOptions({...options,investigations:[{id:"one",projects:["p1"],agents:["review"]}]});
+  const service=createFeedback(cfg,{key:"k",fetchImpl:async()=>response(fixture())});
+  assert.equal(await service.adviceFor("review"),"");
+  assert.equal(await service.adviceFor("review","p2"),"");
+  assert.equal(await service.adviceFor("build","p1"),"");
+  assert.ok(await service.adviceFor("review","p1"));
+});
+test("global discovery can be disabled independently of scoped investigations",async()=>{
+  const cfg=parseOptions({...automatic,allowGlobalDiscovery:false,investigations:[{id:"one",projects:["p"]}],autoDiscover:true});
+  const service=createFeedback(cfg,{key:"k",fetchImpl:async url=>{assert.ok(url.endsWith("/lens/one"));return response(fixture())}});
+  assert.equal(await service.adviceFor("build","other"),"");
+  assert.ok(await service.adviceFor("build","p"));
+});
+test("turn snapshot survives cache refresh, queued admission, and missing marker after compaction",async()=>{
+  let calls=0;
+  const fn=createTurnFeedback({adviceFor:async()=>String(++calls)},parseOptions(options));
+  const e={sessionID:"s",agent:"build",messages:[{metadata:{"opencode-lens-feedback.turn":"a"}}]};
+  assert.deepEqual(await Promise.all([fn(e,"p"),fn(e,"p")]),["1","1"]);
+  assert.equal(await fn({...e,messages:[]},"p"),"1");
+  assert.equal(await fn({...e,messages:[{metadata:{"opencode-lens-feedback.turn":"b"}}]},"p"),"2");
+  assert.equal(await fn({...e,sessionID:"other"},"p"),"3");
+  assert.equal(await fn(e,"other"),"4");
+});
+test("runtime uses actual session project and delivered prompt marker",async()=>{
+  const hooks={}; let calls=0;
+  await setupFeedback({options:{...options,investigations:[{id:"one",projects:["p"]}],cacheTtlSeconds:30},
+    session:{get:async({sessionID})=>({projectID:sessionID}),hook:async(n,f)=>{hooks[n]=f;}}},
+    {env:{LENS_FEEDBACK_API_KEY:"key"},fetchImpl:async()=>response(fixture({suggestion:"Suggestion "+ ++calls})),now:()=>clock});
+  let clock=0;
+  const a={metadata:{other:true}},b={metadata:{}};
+  hooks.prompt(a);hooks.prompt(b);
+  assert.equal(a.metadata.other,true);
+  const event=(id,metadata)=>({sessionID:id,agent:"review",messages:[{metadata}],system:[]});
+  const first=event("p",a.metadata);await hooks.context(first);
+  clock=31000;
+  const same=event("p",a.metadata);await hooks.context(same);
+  assert.deepEqual(same.system,first.system);
+  const next=event("p",b.metadata);await hooks.context(next);
+  assert.ok(next.system[0].text.includes("Suggestion 2"));
+  const other=event("q",a.metadata);await hooks.context(other);assert.deepEqual(other.system,[]);
+});
+test("recurrence counts distinct findings, not repeated polling, and ages out",()=>{
+  const f={id:"a",investigationId:"i",suggestion:"Same"};
+  let x=observe([f],[],0,100);
+  x=observe([f],x.history,10,100);
+  assert.equal(x.findings[0].occurrences,1);
+  x=observe([{...f,id:"b",suggestion:"same"}],x.history,20,100);
+  assert.equal(x.findings[0].occurrences,2);
+  x=observe([{...f,id:"c"}],x.history,200,100);
+  assert.equal(x.findings[0].occurrences,1);
+});
+test("validated knowledge is explicitly curated, scoped and expires",async()=>{
+  const cfg=parseOptions({...options,allowOpenFindings:false,validatedKnowledge:[{id:"k",suggestion:"Reviewed advice",projects:["p"],agents:["build"],reviewUntil:"2026-11-30"}]});
+  let clock=Date.parse("2026-11-30");
+  const service=createFeedback(cfg,{key:"k",now:()=>clock,fetchImpl:async()=>response(fixture())});
+  assert.ok((await service.adviceFor("build","p")).includes("Reviewed advice"));
+  assert.equal(await service.adviceFor("review","p"),"");
+  assert.equal(await service.adviceFor("build","q"),"");
+  clock+=86400000;assert.equal(await service.adviceFor("build","p"),"");
+});
+test("offline cache survives restart, retains only approved findings, and never extends TTL",async()=>{
+  const map=new Map(),storage={get:async k=>map.get(k),set:async(k,v)=>map.set(k,v)};
+  const cfg=parseOptions({...options,persistentCache:true,approvedFindingIds:["f1"],offlineTtlSeconds:60});
+  let clock=100;
+  const make=fetchImpl=>createFeedback(cfg,{key:"k",storage,now:()=>clock,fetchImpl});
+  await make(async()=>response(fixture(),fixture({id:"f2",suggestion:"Unapproved secret"}))).adviceFor("build");
+  assert.ok(!JSON.stringify([...map]).includes("Unapproved secret"));
+  const offline=async()=>{throw Error("network")};
+  assert.ok(await make(offline).adviceFor("build"));
+  clock+=60000;assert.equal(await make(offline).adviceFor("build"),"");
+});
+test("authorization failure and successful empty response invalidate persistent cache",async()=>{
+  const map=new Map(),storage={get:async k=>map.get(k),set:async(k,v)=>map.set(k,v)};
+  const cfg=parseOptions({...options,persistentCache:true,approvedFindingIds:["f1"]});
+  const make=fetchImpl=>createFeedback(cfg,{key:"k",storage,fetchImpl});
+  for(const clear of [async()=>({ok:false,status:403}),async()=>response()]){
+    await make(async()=>response(fixture())).adviceFor("build");
+    assert.equal(await make(clear).adviceFor("build"),"");
+    assert.equal(await make(async()=>{throw Error("network")}).adviceFor("build"),"");
+  }
+});
+
+
+test("scoped config disables global discovery unless explicitly enabled",()=>{
+  const cfg=parseOptions({...automatic,autoDiscover:true,investigations:[{id:"one",projects:["p"]}]});
+  assert.equal(cfg.allowGlobalDiscovery,false);
+  assert.equal(parseOptions({...automatic,allowGlobalDiscovery:true,investigations:[{id:"one",projects:["p"]}]}).allowGlobalDiscovery,true);
+});
+test("offline snapshot hard expiry also bounds RAM and pinned turn",async()=>{
+  const map=new Map(),storage={get:async k=>map.get(k),set:async(k,v)=>map.set(k,v)};
+  const cfg=parseOptions({...options,persistentCache:true,approvedFindingIds:["f1"],offlineTtlSeconds:60});
+  let clock=0;
+  await createFeedback(cfg,{key:"k",storage,now:()=>clock,fetchImpl:async()=>response(fixture())}).adviceFor("build");
+  clock=59000;
+  const service=createFeedback(cfg,{key:"k",storage,now:()=>clock,fetchImpl:async()=>{throw Error("network")}});
+  const turn=createTurnFeedback(service,cfg,()=>clock);
+  const event={sessionID:"s",agent:"build",messages:[{metadata:{"opencode-lens-feedback.turn":"a"}}]};
+  assert.ok(await turn(event));
+  clock=60000;
+  assert.equal(await turn(event),"");
+  assert.equal(await service.adviceFor("build"),"");
 });
