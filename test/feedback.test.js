@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadOptions, parseOptions, extractFindings, extractDiscoveredFindings, renderAdvice, createFeedback, createTurnFeedback, observe, setupFeedback } from "../src/feedback.js";
+import { loadOptions, parseOptions, extractFindings, extractDiscoveredFindings, renderAdvice, createFeedback, createTurnFeedback, observe, candidateFindings, setupFeedback } from "../src/feedback.js";
 
 const options = {baseUrl:"https://lens.example.test", investigations:["one"], allowOpenFindings:true};
 const fixture = (extra = {}) => ({id:"f1", status:"open", priority:"high", suggestion:"Prefer targeted tests before running the full suite.", evidence:[{quote:"DO NOT INJECT RAW TRACE"}], ...extra});
@@ -292,4 +292,91 @@ test("offline snapshot hard expiry also bounds RAM and pinned turn",async()=>{
   clock=60000;
   assert.equal(await turn(event),"");
   assert.equal(await service.adviceFor("build"),"");
+});
+
+
+test("native Lens metadata from realistic API shape drives recurrence and candidate review",()=>{
+  const cfg=parseOptions(options), clock=Date.parse("2026-11-30T18:47:10Z");
+  const record=fixture({kind:"issue",occurrences:["opaque-a","opaque-a","opaque-b"],investigation_runs:["run-a","run-b"],
+    first_seen:"2026-11-29T18:47:10Z",last_seen:"2026-11-30T18:47:10Z",revision:2,merged_finding_ids:["old"],evidence:[{quote:"PRIVATE"}]});
+  const found=extractFindings({findings:[record]},"one",cfg,clock);
+  assert.equal(found[0].nativeOccurrences,2);
+  assert.equal(found[0].investigationRuns,2);
+  assert.equal(observe(found,[],clock,1000).findings[0].occurrences,2);
+  assert.equal(candidateFindings(found,cfg).length,1);
+  assert.equal(candidateFindings(found,cfg)[0].approved,false);
+  assert.ok(!JSON.stringify(found).includes("PRIVATE"));
+  assert.ok(!JSON.stringify(found).includes("opaque-a"));
+  const oneRun=extractFindings({findings:[{...record,investigation_runs:["run-a"]}]},"one",cfg,clock);
+  assert.equal(candidateFindings(oneRun,cfg).length,0);
+});
+test("kind and age filtering; missing suggestion and legacy fields remain safe",()=>{
+  const cfg=parseOptions({...options,findingKinds:["issue"],maxFindingAgeDays:1});
+  const clock=Date.parse("2026-11-30T18:47:10Z");
+  const found=extractFindings({findings:[
+    fixture({id:"old",kind:"issue",last_seen:"2026-11-28T18:00:00Z"}),
+    fixture({id:"pattern",kind:"pattern"}),
+    fixture({id:"empty",suggestion:""}),
+    fixture({id:"fresh",kind:"issue",last_seen:"2026-11-30T18:00:00Z"}),
+    fixture({id:"legacy"})
+  ]},"one",cfg,clock);
+  assert.deepEqual(found.map(f=>f.id),["fresh","legacy"]);
+});
+test("unapproved candidates can be diagnosed but never injected",async()=>{
+  const cfg=parseOptions({...options,allowOpenFindings:false});
+  let info;
+  const service=createFeedback(cfg,{key:"k",diagnostics:{source:(_,x)=>info=x,selection:()=>{}},
+    fetchImpl:async()=>response(fixture({kind:"issue",occurrences:["a","b"],investigation_runs:["r1","r2"]}))});
+  assert.equal(await service.adviceFor("build"),"");
+  assert.equal(info.eligible,1);
+  assert.equal(info.usable,0);
+  assert.equal(info.candidates.length,1);
+});
+test("diagnostic snapshot contains no recommendation, credential or raw trace",async t=>{
+  const dir=await mkdtemp(join(tmpdir(),"lens-diagnostics-"));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const {createDiagnostics}=await import("../src/diagnostics.js");
+  const {readFile,stat}=await import("node:fs/promises");
+  const diagnostics=createDiagnostics({env:{XDG_STATE_HOME:dir},now:()=>6000});
+  diagnostics.setup({version:"test"});
+  const cfg=parseOptions(options);
+  const service=createFeedback(cfg,{key:"PRIVATE-KEY",diagnostics,fetchImpl:async()=>response(fixture({suggestion:"PRIVATE-SUGGESTION"}))});
+  assert.ok(await service.adviceFor("build"));
+  diagnostics.context({injected:true,characters:42});
+  await diagnostics.flush();
+  const file=join(dir,"opencode-lens-feedback","diagnostics.json");
+  const data=await readFile(file,"utf8");
+  assert.ok(!data.includes("PRIVATE"));
+  assert.equal(JSON.parse(data).injections,1);
+  assert.equal((await stat(file)).mode & 0o777,0o600);
+});
+
+
+test("diagnostics work without approval or validated knowledge and report first context",async t=>{
+  const dir=await mkdtemp(join(tmpdir(),"lens-diagnostics-"));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const {readFile}=await import("node:fs/promises");
+  const hooks={};
+  await setupFeedback({options:{...options,allowOpenFindings:false,diagnostics:true},session:{hook:async(n,f)=>{hooks[n]=f;}}},
+    {env:{XDG_STATE_HOME:dir,XDG_CONFIG_HOME:dir,LENS_FEEDBACK_API_KEY:"key"},now:()=>1000,
+    fetchImpl:async()=>response(fixture({kind:"issue",occurrences:["a","b"],investigation_runs:["r"]}))});
+  const e={agent:"build",system:[]};await hooks.context(e);
+  assert.deepEqual(e.system,[]);
+  const report=JSON.parse(await readFile(join(dir,"opencode-lens-feedback","diagnostics.json"),"utf8"));
+  assert.equal(report.contexts,1);
+  assert.equal(report.sources["id:one"].eligible,1);
+  assert.equal(report.sources["id:one"].nativeRecurring,1);
+  assert.equal(report.sources["id:one"].candidates.length,0);
+});
+test("anonymized first-export shape: 7 findings, 6 suggestions, 1 repeated issue, 0 candidates",()=>{
+  const cfg=parseOptions(options), clock=Date.parse("2026-11-30T18:47:11Z");
+  const findings=Array.from({length:7},(_,i)=>fixture({
+    id:"example-"+i,kind:i<4?"pattern":"issue",suggestion:i===0?"":"Generic recommendation "+i,
+    occurrences:i===5?["trace-a","trace-b"]:["trace-a"],investigation_runs:["one-run"],
+    first_seen:"2026-11-30T18:47:10Z",last_seen:"2026-11-30T18:47:10Z",revision:1,merged_finding_ids:[]
+  }));
+  const filtered=extractFindings({findings},"one",cfg,clock);
+  assert.equal(filtered.length,6);
+  assert.equal(filtered.filter(f=>f.nativeOccurrences>1).length,1);
+  assert.equal(candidateFindings(filtered,cfg).length,0);
 });
