@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseOptions, extractFindings, renderAdvice, createFeedback, setupFeedback } from "../src/feedback.js";
+import { parseOptions, extractFindings, extractDiscoveredFindings, renderAdvice, createFeedback, setupFeedback } from "../src/feedback.js";
 
 const options = {baseUrl:"https://lens.example.test", investigations:["one"], allowOpenFindings:true};
 const fixture = (extra = {}) => ({id:"f1", status:"open", priority:"high", suggestion:"Prefer targeted tests before running the full suite.", evidence:[{quote:"DO NOT INJECT RAW TRACE"}], ...extra});
@@ -69,4 +69,67 @@ test("synchronous failures recover after backoff", async () => {
   clock=60001;
   assert.ok(await service.adviceFor("build"));
   assert.equal(calls,2);
+});
+
+const automatic = {baseUrl:"https://lens.example.test",allowOpenFindings:true};
+const lens = (id, settings, findings = [fixture({id, suggestion:"Advice for " + id})]) => ({id,settings,findings});
+test("automatic discovery defaults to OpenCode/OpenChamber and excludes unrelated or ambiguous scopes", () => {
+  const cfg = parseOptions(automatic);
+  assert.equal(cfg.autoDiscover,true);
+  assert.equal(parseOptions(options).autoDiscover,false);
+  assert.throws(()=>parseOptions({...automatic,autoDiscover:false}));
+  assert.throws(()=>parseOptions({...automatic,autoDiscover:"true"}));
+  const found=extractDiscoveredFindings({lenses:[
+    lens("oc",{agent_name:"opencode",source:"traces"}),
+    lens("ch",{agent_name:"OpenChamber"}),
+    lens("service",{service:"opencode"}),
+    lens("paused",{agent_name:"opencode",enabled:false}),
+    lens("other",{agent_name:"codex",name:"OpenCode"}),
+    lens("all",{name:"OpenCode"}),
+    lens("conflict",{agent_name:"opencode",service:"other"}),
+    lens("logs",{agent_name:"opencode",source:"logs"}),
+    lens("closed",{agent_name:"opencode"},[fixture({status:"resolved"})]),
+    lens("no-findings",{agent_name:"opencode"},null),
+  ]},cfg);
+  assert.deepEqual(found.map(f=>f.investigationId),["oc","ch","service","paused"]);
+});
+test("automatic list cache coalesces, refreshes and detects new investigations with one GET", async () => {
+  let clock=0,calls=0;
+  let lenses=[lens("first",{agent_name:"opencode"})];
+  const service=createFeedback(parseOptions({...automatic,cacheTtlSeconds:30}),{key:"k",now:()=>clock,fetchImpl:async(url,init)=>{
+    calls++;assert.equal(url,"https://lens.example.test/lens");assert.equal(init.method,"GET");
+    return {ok:true,json:async()=>({lenses})};
+  }});
+  const [a,b]=await Promise.all([service.adviceFor("build"),service.adviceFor("review")]);
+  assert.equal(a,b);assert.ok(a.includes("Advice for first"));assert.equal(calls,1);
+  lenses=[lens("second",{agent_name:"openchamber"})];
+  assert.equal(await service.adviceFor("build"),a);
+  clock=30001;
+  const refreshed=await service.adviceFor("build");
+  assert.ok(refreshed.includes("Advice for second"));assert.ok(!refreshed.includes("Advice for first"));assert.equal(calls,2);
+});
+test("explicit scopes override discovery; approval and failure isolation apply", async () => {
+  const cfg=parseOptions({...automatic,autoDiscover:true,investigations:[{id:"one",agents:["build"]}],allowOpenFindings:false,approvedFindingIds:["f1"]});
+  const entries=[lens("one",{agent_name:"opencode"},[fixture()]),lens("two",{agent_name:"opencode"},[fixture({id:"unapproved"})])];
+  assert.deepEqual(extractDiscoveredFindings({lenses:entries},cfg),[]);
+  let calls=0;
+  const service=createFeedback(cfg,{key:"k",warn:()=>{},fetchImpl:async url=>{
+    calls++;
+    if(url.endsWith("/lens"))return {ok:true,json:async()=>({lenses:entries})};
+    return response(fixture());
+  }});
+  assert.equal(await service.adviceFor("review"),"");
+  assert.ok(await service.adviceFor("build"));
+  assert.equal(calls,2);
+});
+test("discovery failure or empty list never blocks agent; retries after backoff", async () => {
+  let clock=0,calls=0;
+  const service=createFeedback(parseOptions(automatic),{key:"k",now:()=>clock,warn:()=>{},fetchImpl:async()=>{
+    calls++;return {ok:true,json:async()=>calls===1?{bad:[]}:calls===2?{lenses:[]}:{lenses:[lens("new",{agent_name:"opencode"})]}};
+  }});
+  assert.equal(await service.adviceFor("build"),"");
+  assert.equal(await service.adviceFor("review"),"");
+  assert.equal(calls,1);
+  clock=60001;assert.equal(await service.adviceFor("build"),"");assert.equal(calls,2);
+  clock+=900001;assert.ok(await service.adviceFor("build"));assert.equal(calls,3);
 });
