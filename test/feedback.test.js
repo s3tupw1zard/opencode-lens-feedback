@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseOptions, extractFindings, extractDiscoveredFindings, renderAdvice, createFeedback, setupFeedback } from "../src/feedback.js";
+import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { loadOptions, parseOptions, extractFindings, extractDiscoveredFindings, renderAdvice, createFeedback, setupFeedback } from "../src/feedback.js";
 
 const options = {baseUrl:"https://lens.example.test", investigations:["one"], allowOpenFindings:true};
 const fixture = (extra = {}) => ({id:"f1", status:"open", priority:"high", suggestion:"Prefer targeted tests before running the full suite.", evidence:[{quote:"DO NOT INJECT RAW TRACE"}], ...extra});
@@ -132,4 +135,56 @@ test("discovery failure or empty list never blocks agent; retries after backoff"
   assert.equal(calls,1);
   clock=60001;assert.equal(await service.adviceFor("build"),"");assert.equal(calls,2);
   clock+=900001;assert.ok(await service.adviceFor("build"));assert.equal(calls,3);
+});
+
+async function configFixture(t) {
+  const dir = await mkdtemp(join(tmpdir(), "lens-feedback-test-"));
+  t.after(() => rm(dir, {recursive:true,force:true}));
+  const configDir = join(dir, "opencode");
+  await mkdir(configDir);
+  return {dir, path:join(configDir,"opencode-lens-feedback.json"), env:{XDG_CONFIG_HOME:dir,LENS_FEEDBACK_API_KEY:"test-key"}};
+}
+test("standalone JSON loads at default XDG path without inline options", async t => {
+  const f=await configFixture(t);
+  await writeFile(f.path,JSON.stringify(automatic));
+  const options=await loadOptions(undefined,f.env);
+  assert.deepEqual(options,automatic);
+  let hook;
+  await setupFeedback({session:{hook:async(name,fn)=>{assert.equal(name,"context");hook=fn;}}},{
+    env:f.env,fetchImpl:async(url)=>{assert.equal(url,"https://lens.example.test/lens");return {ok:true,json:async()=>({lenses:[lens("one",{agent_name:"opencode"})]})};}
+  });
+  const event={agent:"build",system:[]};
+  await hook(event);
+  assert.ok(event.system[0].text.includes("Advice for one"));
+});
+test("inline options override file; explicit path takes precedence over environment",async t=>{
+  const f=await configFixture(t);
+  const external=join(f.dir,"external.json");
+  const inlineFile=join(f.dir,"explicit.json");
+  await writeFile(f.path,JSON.stringify({...automatic,maxFindings:1}));
+  await writeFile(external,JSON.stringify({...automatic,maxFindings:2}));
+  await writeFile(inlineFile,JSON.stringify({...automatic,maxFindings:3}));
+  assert.equal((await loadOptions({maxFindings:4},f.env)).maxFindings,4);
+  const env={...f.env,LENS_FEEDBACK_CONFIG_FILE:external};
+  assert.equal((await loadOptions({},env)).maxFindings,2);
+  assert.equal((await loadOptions({configFile:inlineFile},env)).maxFindings,3);
+  assert.equal((await loadOptions({configFile:inlineFile,maxFindings:4},env)).maxFindings,4);
+});
+test("legacy inline config works without default file; missing explicit file fails closed",async t=>{
+  const f=await configFixture(t);
+  assert.deepEqual(await loadOptions(options,f.env),options);
+  await assert.rejects(loadOptions({configFile:f.path},f.env));
+  await assert.rejects(loadOptions({configFile:"relative.json"},f.env));
+  assert.deepEqual(await loadOptions({enabled:false}, {...f.env,LENS_FEEDBACK_CONFIG_FILE:f.path}),{enabled:false});
+});
+test("bad JSON, non-object JSON and credentials in file disable feedback",async t=>{
+  const f=await configFixture(t);
+  for(const bad of ["{", "[]", "null", JSON.stringify({...automatic,apiKey:"secret"}),JSON.stringify({...automatic,token:"secret"})]){
+    await writeFile(f.path,bad);
+    let warnings=0;
+    await setupFeedback({options:automatic,session:{hook:()=>assert.fail("must not register")}},{
+      env:f.env,warn:()=>warnings++
+    });
+    assert.equal(warnings,1);
+  }
 });
