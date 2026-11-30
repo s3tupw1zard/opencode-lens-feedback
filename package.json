@@ -1,6 +1,6 @@
 {
   "name": "opencode-lens-feedback",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Read-only LiteLLM Lens findings for OpenCode v2 agents",
   "type": "module",
   "exports": {

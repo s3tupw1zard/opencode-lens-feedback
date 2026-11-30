@@ -4,31 +4,38 @@ A minimal, read-only server plugin for OpenCode **v2**. It feeds existing LiteLL
 
 ## Install
 
-Clone this private repository onto the host running the OpenCode server (the same server used by OpenChamber, if applicable):
+Install on the host running the OpenCode v2 server (the same server used by OpenChamber, if applicable):
 
 ```sh
-git clone https://github.com/s3tupw1zard/opencode-lens-feedback.git ~/opencode-lens-feedback
+opencode plugin add github:s3tupw1zard/opencode-lens-feedback
 ```
 
-Use the absolute directory path in your existing OpenCode v2 configuration (append to the existing plugins array, not replace it):
+The repository is private; the package installer must have GitHub access. A local checkout with an absolute package path is also supported. If adding manually, append the package entry to the existing `plugins` array; keep all other settings.
 
-```jsonc
+```json
 {
   "plugins": [
-    {
-      "package": "/home/YOUR_USER/opencode-lens-feedback",
-      "options": {
-        "baseUrl": "https://litellm.example.com",
-        "autoDiscover": true,
-        "allowOpenFindings": true,
-        "cacheTtlSeconds": 900,
-        "maxFindings": 5,
-        "maxContextChars": 1600
-      }
-    }
+    { "package": "github:s3tupw1zard/opencode-lens-feedback" }
   ]
 }
 ```
+
+### Separate configuration file
+
+Create `~/.config/opencode/opencode-lens-feedback.json` (or `$XDG_CONFIG_HOME/opencode/opencode-lens-feedback.json` if XDG_CONFIG_HOME is set) as the OpenCode service user:
+
+```json
+{
+  "baseUrl": "https://litellm.example.com",
+  "autoDiscover": true,
+  "allowOpenFindings": true,
+  "cacheTtlSeconds": 900,
+  "maxFindings": 5,
+  "maxContextChars": 1600
+}
+```
+
+Use strict JSON, not JSONC. The file is read once during plugin setup; restart the server to reload it. There is no file creation or modification by the plugin. To choose another absolute path, set `LENS_FEEDBACK_CONFIG_FILE` in the OpenCode service environment or specify `options.configFile` on the package entry (the latter takes precedence). Other inline plugin options override file settings. Existing inline-only configurations work when the default file is absent. A malformed file or missing explicitly selected file disables feedback and logs a generic warning; the agent continues normally. Do not store API credentials in this file. Keep them in the service environment.
 
 Use the LiteLLM proxy base URL, not the model /v1 URL or the Lens OTLP ingestion URL. Automatic discovery reads GET /lens. No investigation IDs are needed unless you want explicit scoping. Configure the key through the OpenCode service environment, not the JSON or Git:
 
@@ -41,7 +48,7 @@ If your service manager differs, set the equivalent environment variable there a
 
 ### Scoping
 
-With no explicit investigation IDs, autoDiscover defaults to true. The plugin reads the Lens list once per cache interval and uses only investigations with a structured settings.agent_name or settings.service equal to opencode or openchamber (case-insensitive). The official tracing plugin identifies OpenChamber-hosted OpenCode runs as opencode. Unscoped investigations, conflicting selectors, non-trace sources and unrelated agents are excluded; display names are not used. Paused investigations can still supply existing open findings. Automatic discovery never creates investigations, starts analysis, or changes Lens settings. Lens must already have generated findings. Explicit investigation IDs remain supported and override discovery for those IDs, including per-agent scope. By default each explicitly configured investigation applies to all agent contexts in that plugin configuration. Configure project-specific investigation IDs in the project's OpenCode configuration; reserve global configuration for genuinely cross-project advice. To target named agents, use entries such as:
+With no explicit investigation IDs, autoDiscover defaults to true. The plugin reads the Lens list once per cache interval and uses only investigations with a structured settings.agent_name or settings.service equal to opencode or openchamber (case-insensitive). The official tracing plugin identifies OpenChamber-hosted OpenCode runs as opencode. Unscoped investigations, conflicting selectors, non-trace sources and unrelated agents are excluded; display names are not used. Paused investigations can still supply existing open findings. Automatic discovery never creates investigations, starts analysis, or changes Lens settings. Lens must already have generated findings. Explicit investigation IDs remain supported and override discovery for those IDs, including per-agent scope. By default each explicitly configured investigation applies to all agent contexts in that plugin configuration. Configure project-specific investigation IDs through inline options or an explicitly selected config file in the project's OpenCode configuration; reserve global configuration for genuinely cross-project advice. Set autoDiscover: false for strictly project-specific explicit IDs. To target named agents, use entries such as:
 
 ```json
 {"investigations":[{"id":"global-investigation"},{"id":"review-investigation","agents":["review"]}]}
@@ -58,6 +65,7 @@ The default is **manual opt-in**: only open findings whose IDs occur in `approve
 | Option | Default | Meaning |
 |---|---|---|
 | enabled | true | Enable feedback |
+| configFile | XDG/default config path | Optional absolute override on the inline plugin entry |
 | baseUrl | required | LiteLLM proxy base URL; HTTPS or localhost HTTP |
 | autoDiscover | true when no IDs are supplied | Discover only OpenCode/OpenChamber investigations via GET /lens |
 | investigations | [] | Up to 16 explicit IDs, or objects with id and optional agents; explicit scopes override discovery for the same ID |
