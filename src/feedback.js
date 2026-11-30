@@ -1,3 +1,30 @@
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { isAbsolute, join } from "node:path";
+
+// Read once at plugin setup. No secrets or writes are needed.
+export async function loadOptions(raw = {}, env = process.env) {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Invalid inline options");
+  if (raw.enabled === false) return raw;
+  const { configFile, ...inline } = raw;
+  const override = configFile ?? env.LENS_FEEDBACK_CONFIG_FILE;
+  const configHome = env.XDG_CONFIG_HOME || join(homedir(), ".config");
+  const path = override ?? join(configHome, "opencode", "opencode-lens-feedback.json");
+  if (typeof path !== "string" || !isAbsolute(path)) throw new Error("Configuration path must be absolute");
+  let file;
+  try {
+    file = JSON.parse(await readFile(path, "utf8"));
+  } catch (error) {
+    // An explicitly selected missing file is a configuration error, not a fallback.
+    if (error?.code === "ENOENT" && override === undefined) return inline;
+    throw error;
+  }
+  if (file === null || typeof file !== "object" || Array.isArray(file)) throw new Error("Configuration must be a JSON object");
+  // No API key may be stored here; the existing apiKeyEnv option names its environment variable.
+  if (Object.hasOwn(file, "apiKey") || Object.hasOwn(file, "token")) throw new Error("Store credentials in the service environment");
+  return { ...file, ...inline };
+}
+
 export function parseOptions(raw = {}) {
   if (raw.enabled === false) return null;
   const int = (key, fallback, min, max) => {
@@ -125,7 +152,7 @@ export function createFeedback(cfg, {fetchImpl = globalThis.fetch, now = Date.no
 export async function setupFeedback(ctx, {env = process.env, fetchImpl = globalThis.fetch, now = Date.now, warn = (m) => console.warn("[opencode-lens-feedback] " + m)} = {}) {
   let cfg;
   try {
-    cfg = parseOptions(ctx.options);
+    cfg = parseOptions(await loadOptions(ctx.options, env));
   } catch {
     warn("Invalid configuration; feedback disabled. See README.");
     return;
