@@ -226,7 +226,7 @@ export function createFeedback(cfg, {fetchImpl = globalThis.fetch, now = Date.no
         const data = await resp.json();
         const allEligible = extract(data,{ignoreApproval:true}).slice(0,2000);
         const findings = allEligible.filter(f=>cfg.allowOpenFindings || cfg.approved.has(f.id));
-        diagnostics?.source(cacheKey,{status:"ok",lastSuccess:now(),eligible:allEligible.length,approved:allEligible.filter(f=>cfg.approved.has(f.id)).length,usable:findings.length,candidates:candidateFindings(allEligible,cfg)});
+        diagnostics?.source(cacheKey,{status:"ok",lastSuccess:now(),eligible:allEligible.length,approved:allEligible.filter(f=>cfg.approved.has(f.id)).length,usable:findings.length,nativeRecurring:allEligible.filter(f=>f.nativeOccurrences>1).length,issues:allEligible.filter(f=>f.kind==="issue").length,patterns:allEligible.filter(f=>f.kind==="pattern").length,candidates:candidateFindings(allEligible,cfg)});
         saved = await readState(cacheKey);
         const observed = observe(findings,histories.get(cacheKey) ?? saved?.history,now(),cfg.recurrenceWindow);
         histories.set(cacheKey,observed.history);
@@ -319,7 +319,7 @@ export async function setupFeedback(ctx, {env = process.env, fetchImpl = globalT
     return;
   }
   if (!cfg) return;
-  if (!cfg.allowOpenFindings && !cfg.approved.size && !cfg.validatedKnowledge.length) {
+  if (!cfg.allowOpenFindings && !cfg.approved.size && !cfg.validatedKnowledge.length && !cfg.diagnostics) {
     warn("No findings approved; feedback disabled. See README.");
     return;
   }

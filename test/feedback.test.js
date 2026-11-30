@@ -350,3 +350,33 @@ test("diagnostic snapshot contains no recommendation, credential or raw trace",a
   assert.equal(JSON.parse(data).injections,1);
   assert.equal((await stat(file)).mode & 0o777,0o600);
 });
+
+
+test("diagnostics work without approval or validated knowledge and report first context",async t=>{
+  const dir=await mkdtemp(join(tmpdir(),"lens-diagnostics-"));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const {readFile}=await import("node:fs/promises");
+  const hooks={};
+  await setupFeedback({options:{...options,allowOpenFindings:false,diagnostics:true},session:{hook:async(n,f)=>{hooks[n]=f;}}},
+    {env:{XDG_STATE_HOME:dir,XDG_CONFIG_HOME:dir,LENS_FEEDBACK_API_KEY:"key"},now:()=>1000,
+    fetchImpl:async()=>response(fixture({kind:"issue",occurrences:["a","b"],investigation_runs:["r"]}))});
+  const e={agent:"build",system:[]};await hooks.context(e);
+  assert.deepEqual(e.system,[]);
+  const report=JSON.parse(await readFile(join(dir,"opencode-lens-feedback","diagnostics.json"),"utf8"));
+  assert.equal(report.contexts,1);
+  assert.equal(report.sources["id:one"].eligible,1);
+  assert.equal(report.sources["id:one"].nativeRecurring,1);
+  assert.equal(report.sources["id:one"].candidates.length,0);
+});
+test("anonymized first-export shape: 7 findings, 6 suggestions, 1 repeated issue, 0 candidates",()=>{
+  const cfg=parseOptions(options), clock=Date.parse("2026-11-30T18:47:11Z");
+  const findings=Array.from({length:7},(_,i)=>fixture({
+    id:"example-"+i,kind:i<4?"pattern":"issue",suggestion:i===0?"":"Generic recommendation "+i,
+    occurrences:i===5?["trace-a","trace-b"]:["trace-a"],investigation_runs:["one-run"],
+    first_seen:"2026-11-30T18:47:10Z",last_seen:"2026-11-30T18:47:10Z",revision:1,merged_finding_ids:[]
+  }));
+  const filtered=extractFindings({findings},"one",cfg,clock);
+  assert.equal(filtered.length,6);
+  assert.equal(filtered.filter(f=>f.nativeOccurrences>1).length,1);
+  assert.equal(candidateFindings(filtered,cfg).length,0);
+});

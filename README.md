@@ -93,13 +93,13 @@ Lens findings can include kind (issue or pattern), occurrences, investigation_ru
 
 A finding with at least two distinct occurrences and two distinct investigation runs is a **review candidate**, not validated knowledge. Candidate IDs and counts are exposed in diagnostics even in manual approval mode; they never bypass approval. Review the finding in Lens and add a suitably generalized recommendation to validatedKnowledge manually. No model calls, embeddings, automatic writes to Lens or inferred project/agent attribution. Actual Lens evidence carries execution/span IDs, not trustworthy project or agent IDs; explicit scope remains necessary.
 
-Enable `"diagnostics": true` and restart the service. Run a normal session, then inspect:
+Enable `"diagnostics": true` and restart the service. In manual approval mode the plugin can now diagnose findings without injecting anything, even with no approved IDs or validated knowledge. Run a normal session, then inspect:
 
 ```sh
 jq . "${XDG_STATE_HOME:-$HOME/.local/state}/opencode-lens-feedback/diagnostics.json"
 ```
 
-This opt-in atomic 0600 snapshot records fetch status, HTTP status on failures, eligible/approved/usable counts, review candidate IDs, recurrence counts, configured cache settings, storage availability and recent context injection state. It contains no suggestion text, raw trace content, keys or project IDs. Updated during activity (at most once per five seconds, no timer); run another turn to refresh if needed. It is not a trace export or a history log. Delete the file after debugging if desired. Candidate lists are capped per source; source keys identify discovery or explicitly configured investigation IDs. A diagnostic snapshot may be overwritten if multiple plugin instances share the same state directory.
+This opt-in atomic 0600 snapshot records fetch status, HTTP status on failures, eligible/approved/usable counts, native recurring issue/pattern counts, review candidate IDs, recurrence counts, configured cache settings, storage availability and recent context injection state. It contains no suggestion text, raw trace content, keys or project IDs. Updated during activity (startup and first context immediately, then at most once per five seconds, no timer); run another turn to refresh if needed. It is not a trace export or a history log. Delete the file after debugging if desired. Candidate lists are capped per source; source keys identify discovery or explicitly configured investigation IDs. A diagnostic snapshot may be overwritten if multiple plugin instances share the same state directory.
 
 ## Options
 

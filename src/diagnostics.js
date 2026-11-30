@@ -9,7 +9,7 @@ export function createDiagnostics({env=process.env,now=Date.now,warn=()=>{}}={})
   const dir=join(env.XDG_STATE_HOME || join(homedir(),".local","state"),"opencode-lens-feedback");
   const file=join(dir,"diagnostics.json");
   const state={schemaVersion:1,sources:{},contexts:0,injections:0};
-  let queue=Promise.resolve(), lastWrite=-Infinity, dirty=true;
+  let queue=Promise.resolve(), lastWrite=-Infinity, dirty=true, firstContextWritten=false;
   const mark=()=>{dirty=true;};
   return {
     setup(info){state.plugin=info;mark();},
@@ -23,7 +23,9 @@ export function createDiagnostics({env=process.env,now=Date.now,warn=()=>{}}={})
     selection(info){state.selection=info;mark();},
     context(info){state.contexts++;if(info.injected)state.injections++;state.lastContext=info;mark();},
     async flush(){
-      if(!dirty || now()-lastWrite<5000)return;
+      const firstContext=state.contexts>0 && !firstContextWritten;
+      if(!dirty || (!firstContext && now()-lastWrite<5000))return;
+      if(firstContext)firstContextWritten=true;
       dirty=false;lastWrite=now();
       const content=JSON.stringify({...state,updatedAt:new Date(now()).toISOString()},null,2)+"\n";
       queue=queue.then(async()=>{
