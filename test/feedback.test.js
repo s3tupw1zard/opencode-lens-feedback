@@ -56,3 +56,17 @@ test("disabled and invalid configurations do not register hooks",async()=>{
   await setupFeedback({...ctx,options:{baseUrl:"http://remote.test"}},{env:{},warn:()=>{}});
   assert.throws(()=>parseOptions({...options,baseUrl:"https://name:secret@example.test"}));
 });
+test("synchronous failures recover after backoff", async () => {
+  let clock=0,calls=0;
+  const service=createFeedback(parseOptions(options),{key:"x",now:()=>clock,fetchImpl:()=>{
+    calls++;
+    if(calls===1) throw Error("sync failure");
+    return response(fixture());
+  }});
+  assert.equal(await service.adviceFor("build"),"");
+  assert.equal(await service.adviceFor("build"),"");
+  assert.equal(calls,1);
+  clock=60001;
+  assert.ok(await service.adviceFor("build"));
+  assert.equal(calls,2);
+});
