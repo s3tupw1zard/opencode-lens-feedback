@@ -19,7 +19,7 @@ Use the absolute directory path in your existing OpenCode v2 configuration (appe
       "package": "/home/YOUR_USER/opencode-lens-feedback",
       "options": {
         "baseUrl": "https://litellm.example.com",
-        "investigations": ["YOUR_LENS_INVESTIGATION_ID"],
+        "autoDiscover": true,
         "allowOpenFindings": true,
         "cacheTtlSeconds": 900,
         "maxFindings": 5,
@@ -30,7 +30,7 @@ Use the absolute directory path in your existing OpenCode v2 configuration (appe
 }
 ```
 
-Use the LiteLLM proxy base URL, not the model /v1 URL or the Lens OTLP ingestion URL. Obtain investigation IDs in Lens or from GET /lens. Configure the key through the OpenCode service environment, not the JSON or Git:
+Use the LiteLLM proxy base URL, not the model /v1 URL or the Lens OTLP ingestion URL. Automatic discovery reads GET /lens. No investigation IDs are needed unless you want explicit scoping. Configure the key through the OpenCode service environment, not the JSON or Git:
 
 ```sh
 opencode service set env LENS_FEEDBACK_API_KEY 'YOUR_READ_ONLY_PROXY_ADMIN_KEY'
@@ -41,17 +41,17 @@ If your service manager differs, set the equivalent environment variable there a
 
 ### Scoping
 
-By default each configured investigation applies to all agent contexts in that plugin configuration. Configure project-specific investigation IDs in the project's OpenCode configuration; reserve global configuration for genuinely cross-project advice. To target named agents, use entries such as:
+With no explicit investigation IDs, autoDiscover defaults to true. The plugin reads the Lens list once per cache interval and uses only investigations with a structured settings.agent_name or settings.service equal to opencode or openchamber (case-insensitive). The official tracing plugin identifies OpenChamber-hosted OpenCode runs as opencode. Unscoped investigations, conflicting selectors, non-trace sources and unrelated agents are excluded; display names are not used. Paused investigations can still supply existing open findings. Automatic discovery never creates investigations, starts analysis, or changes Lens settings. Lens must already have generated findings. Explicit investigation IDs remain supported and override discovery for those IDs, including per-agent scope. By default each explicitly configured investigation applies to all agent contexts in that plugin configuration. Configure project-specific investigation IDs in the project's OpenCode configuration; reserve global configuration for genuinely cross-project advice. To target named agents, use entries such as:
 
 ```json
 {"investigations":[{"id":"global-investigation"},{"id":"review-investigation","agents":["review"]}]}
 ```
 
-Agent matching is exact; the plugin does not assume a Lens finding contains project/agent metadata. OpenChamber requires no additional extension when its sessions use the same OpenCode v2 server with this configuration. It does not automatically discover investigations.
+Agent matching is exact; the plugin does not assume a Lens finding contains project/agent metadata. OpenChamber requires no additional extension when its sessions use the same OpenCode v2 server with this configuration. Set autoDiscover: false and explicit IDs to disable automatic discovery; explicit IDs alone retain the previous manual behavior.
 
 ### Trust and filtering
 
-The default is **manual opt-in**: only open findings whose IDs occur in `approvedFindingIds` are included. Set `allowOpenFindings: true` explicitly to automatically include open findings from the selected investigations (as in the example above). Only the suggestion field is included, never the raw evidence, description, title, traces or API key. Findings are untrusted model-generated data and can contain prompt injection or sensitive information. The advisory wrapper is defense in depth, not a security boundary. Review the Lens investigations, avoid exposing sensitive data to the coding model, and use approval mode if traces may be influenced by untrusted sources. The plugin never changes permissions.
+The default is **manual opt-in**: only open findings whose IDs occur in `approvedFindingIds` are included. Set `allowOpenFindings: true` explicitly to automatically include open findings from the discovered or selected investigations (as in the example above). Only the suggestion field is included, never the raw evidence, description, title, traces or API key. Findings are untrusted model-generated data and can contain prompt injection or sensitive information. The advisory wrapper is defense in depth, not a security boundary. Review the Lens investigations, avoid exposing sensitive data to the coding model, and use approval mode if traces may be influenced by untrusted sources. The plugin never changes permissions.
 
 ## Options
 
@@ -59,7 +59,8 @@ The default is **manual opt-in**: only open findings whose IDs occur in `approve
 |---|---|---|
 | enabled | true | Enable feedback |
 | baseUrl | required | LiteLLM proxy base URL; HTTPS or localhost HTTP |
-| investigations | required | 1–16 investigation IDs, or objects with id and optional agents |
+| autoDiscover | true when no IDs are supplied | Discover only OpenCode/OpenChamber investigations via GET /lens |
+| investigations | [] | Up to 16 explicit IDs, or objects with id and optional agents; explicit scopes override discovery for the same ID |
 | apiKeyEnv | LENS_FEEDBACK_API_KEY | Name of environment variable |
 | allowOpenFindings | false | Explicitly opt into automatic open findings |
 | approvedFindingIds | [] | Allowlist of reviewed open finding IDs |
@@ -72,7 +73,7 @@ The default is **manual opt-in**: only open findings whose IDs occur in `approve
 
 ## Runtime
 
-The documented v2 context hook runs before normal agent-loop requests. Each investigation is fetched lazily via GET /lens/{id}, cached in memory, and shared across concurrent calls within a plugin instance. Only expired entries refresh; errors fail open with up to 60 seconds of backoff. Open findings are sorted by priority, deduplicated, and bounded. Advice may change on cache refresh, including during a long turn; there is no chat-history or config mutation. No polling timers or LLM calls. Appending context still consumes some input tokens on model requests; actual token counts vary by model.
+The documented v2 context hook runs before normal agent-loop requests. Automatic discovery uses the findings already included in GET /lens (one GET per cache refresh, no per-investigation requests). Explicit investigations are fetched lazily via GET /lens/{id}. Both paths cache only filtered suggestions in memory and share concurrent requests within a plugin instance. Only expired entries refresh; errors fail open with up to 60 seconds of backoff. Open findings are sorted by priority, deduplicated, and bounded. Advice may change on cache refresh, including during a long turn; there is no chat-history or config mutation. No polling timers or LLM calls. Appending context still consumes some input tokens on model requests; actual token counts vary by model.
 
 ## Verification
 
@@ -81,6 +82,6 @@ npm test
 npm run check
 ```
 
-Tests use a fake Lens server response and a fake context hook; a real OpenCode v2 + Lens deployment smoke test remains necessary. In Lens, create an investigation with an identifiable harmless recommendation, configure the ID, run a normal primary-agent task and a subagent task, and verify the injected advisory block in their outgoing model traces. Stop Lens and verify a new task still works. Restart OpenCode after changing plugin configuration.
+Tests use a fake Lens server response and a fake context hook; a real OpenCode v2 + Lens deployment smoke test remains necessary. In Lens, create or wait for an OpenCode investigation with an identifiable harmless recommendation, enable automatic discovery (or configure its explicit ID), run a normal primary-agent task and a subagent task, and verify the injected advisory block in their outgoing model traces. Stop Lens and verify a new task still works. Restart OpenCode after changing plugin configuration.
 
 References: [Lens API](https://docs.litellm.ai/docs/proxy/lens/api), [OpenCode v2 server plugin API](https://opencode.ai/docs/build/plugins/server/), [OpenCode package loading](https://opencode.ai/docs/build/plugins/), [official tracing plugin](https://github.com/BerriAI/litellm-lens-plugins).
