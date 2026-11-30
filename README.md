@@ -62,7 +62,7 @@ The default is **manual opt-in**: only open findings whose IDs occur in `approve
 
 ### Learning and project scoping (v0.4)
 
-Use the actual OpenCode project ID from the session (GET /api/session/{sessionID}, field projectID), not a directory basename. This also covers worktrees belonging to the same project. An explicit investigation may be restricted to projects and agents together. If project lookup fails, scoped entries are excluded. Explicit IDs take precedence over auto-discovery; automatically discovered investigations remain global, as before. Set allowGlobalDiscovery to false if you require strict project isolation; associate each project-specific Lens investigation with its project ID explicitly. Lens's documented findings payload does not provide a reliable per-finding project/agent mapping.
+Use the actual OpenCode project ID from the session (GET /api/session/{sessionID}, field projectID), not a directory basename. This also covers worktrees belonging to the same project. An explicit investigation may be restricted to projects and agents together. If project lookup fails, scoped entries are excluded. Explicit IDs take precedence over auto-discovery; automatically discovered investigations remain global, as before. Global discovery defaults to false when any project-scoped entry is configured (explicit true opts into global advice). Set allowGlobalDiscovery to false if you require strict project isolation; associate each project-specific Lens investigation with its project ID explicitly. Lens's documented findings payload does not provide a reliable per-finding project/agent mapping.
 
 Example additions to the separate configuration file:
 
@@ -104,7 +104,7 @@ The optional persistent cache stores at most 100 explicitly approved filtered su
 | maxFindings | 5 | Maximum injected suggestions, 1–20 |
 | maxContextChars | 1600 | Total text character cap, including wrapper (not an exact token cap) |
 | maxSuggestionChars | 600 | Skip oversized suggestions without truncating |
-| allowGlobalDiscovery | true | Allow globally discovered findings; false for strict scoped mode |
+| allowGlobalDiscovery | true unless project scopes exist | Allow globally discovered findings; false for strict scoped mode |
 | stableTurns | true | Pin rendered feedback until a new delivered marked prompt |
 | recurrenceDays | 90 | Recurrence history window, 1–180 days |
 | validatedKnowledge | [] | Up to 100 manually reviewed advisory entries with optional project/agent scopes and reviewUntil |
@@ -114,7 +114,7 @@ The optional persistent cache stores at most 100 explicitly approved filtered su
 
 ## Runtime
 
-The documented v2 context hook runs before normal agent-loop requests. Automatic discovery uses the findings already included in GET /lens (one GET per cache refresh, no per-investigation requests). Explicit investigations are fetched lazily via GET /lens/{id}. Both paths cache filtered suggestions in memory and share concurrent requests within a plugin instance. Only expired entries refresh; errors fail open with up to 60 seconds of backoff (optionally with approved offline feedback). Open findings are sorted by priority, deduplicated, and bounded. By default the rendered advice is pinned per session, agent and project until a new delivered prompt marker is visible. The prompt hook adds only non-model admission metadata, never edits the prompt text. A bounded 1,024-entry in-memory snapshot map survives compaction while the process runs; restart or eviction can refresh it. Synthetic/legacy turns without a marker keep the last snapshot until a marked prompt arrives. No polling timers or LLM calls. Appending context still consumes some input tokens on model requests; actual token counts vary by model.
+The documented v2 context hook runs before normal agent-loop requests. Automatic discovery uses the findings already included in GET /lens (one GET per cache refresh, no per-investigation requests). Explicit investigations are fetched lazily via GET /lens/{id}. Both paths cache filtered suggestions in memory and share concurrent requests within a plugin instance. Only expired entries refresh; errors fail open with up to 60 seconds of backoff (optionally with approved offline feedback). Open findings are sorted by priority, deduplicated, and bounded. By default the rendered advice is pinned per session, agent and project until a new delivered prompt marker is visible. The prompt hook adds only non-model admission metadata, never edits the prompt text. Hard expiry of offline or time-limited reviewed advice takes precedence over stability. A bounded 1,024-entry in-memory snapshot map survives compaction while the process runs; restart or eviction can refresh it. Synthetic/legacy turns without a marker keep the last snapshot until a marked prompt arrives. No polling timers or LLM calls. Appending context still consumes some input tokens on model requests; actual token counts vary by model.
 
 ## Verification
 

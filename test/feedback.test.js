@@ -272,3 +272,24 @@ test("authorization failure and successful empty response invalidate persistent 
     assert.equal(await make(async()=>{throw Error("network")}).adviceFor("build"),"");
   }
 });
+
+
+test("scoped config disables global discovery unless explicitly enabled",()=>{
+  const cfg=parseOptions({...automatic,autoDiscover:true,investigations:[{id:"one",projects:["p"]}]});
+  assert.equal(cfg.allowGlobalDiscovery,false);
+  assert.equal(parseOptions({...automatic,allowGlobalDiscovery:true,investigations:[{id:"one",projects:["p"]}]}).allowGlobalDiscovery,true);
+});
+test("offline snapshot hard expiry also bounds RAM and pinned turn",async()=>{
+  const map=new Map(),storage={get:async k=>map.get(k),set:async(k,v)=>map.set(k,v)};
+  const cfg=parseOptions({...options,persistentCache:true,approvedFindingIds:["f1"],offlineTtlSeconds:60});
+  let clock=0;
+  await createFeedback(cfg,{key:"k",storage,now:()=>clock,fetchImpl:async()=>response(fixture())}).adviceFor("build");
+  clock=59000;
+  const service=createFeedback(cfg,{key:"k",storage,now:()=>clock,fetchImpl:async()=>{throw Error("network")}});
+  const turn=createTurnFeedback(service,cfg,()=>clock);
+  const event={sessionID:"s",agent:"build",messages:[{metadata:{"opencode-lens-feedback.turn":"a"}}]};
+  assert.ok(await turn(event));
+  clock=60000;
+  assert.equal(await turn(event),"");
+  assert.equal(await service.adviceFor("build"),"");
+});

@@ -73,7 +73,7 @@ export function parseOptions(raw = {}) {
   const keyEnv = raw.apiKeyEnv ?? "LENS_FEEDBACK_API_KEY";
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(keyEnv)) throw new Error("Invalid apiKeyEnv");
   return { baseUrl, investigations, autoDiscover, keyEnv, approved: new Set(approved), allowOpenFindings: raw.allowOpenFindings === true,
-    validatedKnowledge, allowGlobalDiscovery: raw.allowGlobalDiscovery !== false,
+    validatedKnowledge, allowGlobalDiscovery: raw.allowGlobalDiscovery ?? ![...investigations,...validatedKnowledge].some(i=>i.projects),
     persistentCache: raw.persistentCache === true, stableTurns: raw.stableTurns !== false,
     offlineTtl: int("offlineTtlSeconds", 86400, 60, 86400)*1000,
     recurrenceWindow: int("recurrenceDays", 90, 1, 180)*86400000,
@@ -203,11 +203,12 @@ export function createFeedback(cfg, {fetchImpl = globalThis.fetch, now = Date.no
         cache.set(cacheKey, {findings:observed.findings, expires: now() + cfg.ttl});
         return observed.findings;
       } catch {
-        let findings = [];
+        let findings = [], hardExpires = Infinity;
         if (cfg.persistentCache && retryable) {
           saved ??= await readState(cacheKey);
           const s = saved?.snapshot;
           if (s && Number.isFinite(s.at) && s.at <= now() && now()-s.at < cfg.offlineTtl && Array.isArray(s.findings)) {
+            hardExpires = s.at + cfg.offlineTtl;
             // Revalidate stored data and current approval; do not extend expiry.
             findings = s.findings.slice(0,100).flatMap(f => {
               if (!f || !cfg.approved.has(f.id) || typeof f.investigationId !== "string") return [];
@@ -218,7 +219,7 @@ export function createFeedback(cfg, {fetchImpl = globalThis.fetch, now = Date.no
           saved ??= await readState(cacheKey);
           await writeState(cacheKey,{history:saved?.history ?? []});
         }
-        cache.set(cacheKey, {findings, expires: now() + Math.min(cfg.ttl,60000)});
+        cache.set(cacheKey, {findings, hardExpires, expires: Math.min(hardExpires,now() + Math.min(cfg.ttl,60000))});
         warn("Lens findings unavailable; using only eligible offline feedback, if configured.");
         return findings;
       }
@@ -226,20 +227,26 @@ export function createFeedback(cfg, {fetchImpl = globalThis.fetch, now = Date.no
     cache.set(cacheKey, {pending});
     return pending;
   }
-  async function adviceFor(agent, project) {
+  async function snapshotFor(agent, project) {
     const ids = cfg.investigations.filter(i => matches(i,agent,project)).map(i=>i.id);
     const requests = ids.map(id => load("id:" + id, "/lens/" + encodeURIComponent(id), data => extractFindings(data, id, cfg)));
     if (cfg.autoDiscover && cfg.allowGlobalDiscovery) requests.push(load("discovery", "/lens", data => extractDiscoveredFindings(data, cfg)));
-    const durable = cfg.validatedKnowledge.filter(i=>matches(i,agent,project) &&
-      (!i.reviewUntil || now() < Date.parse(i.reviewUntil)+86400000)).flatMap(i=>
+    const eligible = cfg.validatedKnowledge.filter(i=>matches(i,agent,project) &&
+      (!i.reviewUntil || now() < Date.parse(i.reviewUntil)+86400000));
+    const durable = eligible.flatMap(i=>
       extractFindings({findings:[{id:i.id,status:"open",suggestion:i.suggestion,priority:"critical"}]},"validated", {...cfg,allowOpenFindings:true}));
-    return renderAdvice([...durable,...(await Promise.all(requests)).flat()],cfg);
+    const findings = (await Promise.all(requests)).flat();
+    const sources = [...ids.map(id=>"id:"+id), ...(cfg.autoDiscover && cfg.allowGlobalDiscovery ? ["discovery"] : [])];
+    const hardExpires = Math.min(Infinity,...sources.map(source=>cache.get(source)?.hardExpires ?? Infinity),
+      ...eligible.map(i=>i.reviewUntil ? Date.parse(i.reviewUntil)+86400000 : Infinity));
+    return {text:renderAdvice([...durable,...findings],cfg),hardExpires};
   }
-  return {adviceFor};
+  async function adviceFor(agent,project) { return (await snapshotFor(agent,project)).text; }
+  return {adviceFor,snapshotFor};
 }
 
 const turnMarker = "opencode-lens-feedback.turn";
-export function createTurnFeedback(service, cfg) {
+export function createTurnFeedback(service, cfg, now = Date.now) {
   const sessions = new Map();
   return async (event, project) => {
     if (!cfg.stableTurns || !event.sessionID) return service.adviceFor(event.agent,project);
@@ -250,13 +257,20 @@ export function createTurnFeedback(service, cfg) {
     const marker = [...(event.messages ?? [])].reverse().find(m =>
       typeof m?.metadata?.[turnMarker] === "string")?.metadata[turnMarker];
     if (prior && (!marker || prior.marker === marker)) {
-      sessions.delete(key); sessions.set(key,prior);
-      return prior.promise;
+      const snapshot = await prior.promise;
+      if (now() < snapshot.hardExpires) {
+        sessions.delete(key); sessions.set(key,prior);
+        return snapshot.text;
+      }
+      // A hard expiry (offline cache or reviewed knowledge) takes precedence over prompt-cache stability.
+      if (sessions.get(key) === prior) sessions.delete(key);
+      return "";
     }
-    const entry = {marker,promise:Promise.resolve().then(()=>service.adviceFor(event.agent,project))};
+    const entry = {marker,promise:Promise.resolve().then(async()=>service.snapshotFor ? service.snapshotFor(event.agent,project) : {text:await service.adviceFor(event.agent,project),hardExpires:Infinity})};
     sessions.delete(key); sessions.set(key,entry);
     if (sessions.size > 1024) sessions.delete(sessions.keys().next().value);
-    return entry.promise;
+    const snapshot = await entry.promise;
+    return now() < snapshot.hardExpires ? snapshot.text : "";
   };
 }
 
@@ -279,7 +293,7 @@ export async function setupFeedback(ctx, {env = process.env, fetchImpl = globalT
     return;
   }
   const service = createFeedback(cfg, {key, fetchImpl, now, warn, storage:ctx.storage});
-  const adviceForTurn = createTurnFeedback(service,cfg);
+  const adviceForTurn = createTurnFeedback(service,cfg,now);
   const scoped = [...cfg.investigations,...cfg.validatedKnowledge].some(i=>i.projects);
   if (cfg.stableTurns) await ctx.session.hook("prompt", event => {
     event.metadata = {...event.metadata,[turnMarker]:randomUUID()};
