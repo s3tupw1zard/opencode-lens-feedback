@@ -66,7 +66,7 @@ export function createFeedback(cfg, {fetchImpl = globalThis.fetch, now = Date.no
     const old = cache.get(id);
     if (old?.pending) return old.pending;
     if (old && now() < old.expires) return old.findings;
-    const pending = (async () => {
+    const pending = Promise.resolve().then(async () => {
       try {
         const resp = await fetchImpl(cfg.baseUrl + "/lens/" + encodeURIComponent(id), {
           method: "GET", headers: {Authorization: "Bearer " + key, Accept: "application/json"},
@@ -83,7 +83,7 @@ export function createFeedback(cfg, {fetchImpl = globalThis.fetch, now = Date.no
         warn("Lens findings unavailable; continuing without feedback for this investigation.");
         return [];
       }
-    })();
+    });
     cache.set(id, {pending});
     return pending;
   }
