@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { createDiagnostics } from "./diagnostics.js";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 
@@ -67,12 +68,18 @@ export function parseOptions(raw = {}) {
     return { id:item.id, suggestion:item.suggestion, reviewUntil:item.reviewUntil, ...scope(item) };
   });
   if (new Set(validatedKnowledge.map(i=>i.id)).size !== validatedKnowledge.length) throw new Error("Duplicate knowledge ID");
-  for (const field of ["allowGlobalDiscovery","persistentCache","stableTurns"]) {
+  for (const field of ["allowGlobalDiscovery","persistentCache","stableTurns","diagnostics"]) {
     if (raw[field] !== undefined && typeof raw[field] !== "boolean") throw new Error("Invalid option: " + field);
   }
+  const kinds = raw.findingKinds ?? ["issue","pattern"];
+  if (!Array.isArray(kinds) || !kinds.length || kinds.some(k=>!["issue","pattern"].includes(k))) throw new Error("Invalid findingKinds");
   const keyEnv = raw.apiKeyEnv ?? "LENS_FEEDBACK_API_KEY";
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(keyEnv)) throw new Error("Invalid apiKeyEnv");
   return { baseUrl, investigations, autoDiscover, keyEnv, approved: new Set(approved), allowOpenFindings: raw.allowOpenFindings === true,
+    findingKinds:new Set(kinds), diagnostics:raw.diagnostics === true,
+    maxFindingAge: int("maxFindingAgeDays", 90, 1, 180)*86400000,
+    candidateMinRuns: int("candidateMinRuns", 2, 2, 20),
+    candidateMinOccurrences: int("candidateMinOccurrences", 2, 2, 100),
     validatedKnowledge, allowGlobalDiscovery: raw.allowGlobalDiscovery ?? ![...investigations,...validatedKnowledge].some(i=>i.projects),
     persistentCache: raw.persistentCache === true, stableTurns: raw.stableTurns !== false,
     offlineTtl: int("offlineTtlSeconds", 86400, 60, 86400)*1000,
@@ -84,21 +91,44 @@ export function parseOptions(raw = {}) {
     maxSuggestionChars: int("maxSuggestionChars", 600, 100, 2000) };
 }
 
-export function extractFindings(payload, investigationId, cfg) {
+const countUnique = values => Array.isArray(values) ? new Set(values.slice(0,2000).filter(v=>typeof v==="string" && v.length>0 && v.length<=2048)).size : 0;
+const dateValue = value => typeof value==="string" && Number.isFinite(Date.parse(value)) ? Date.parse(value) : undefined;
+export function findingMetadata(f) {
+  return {
+    kind: ["issue","pattern"].includes(f.kind) ? f.kind : "unknown",
+    nativeOccurrences:countUnique(f.occurrences),
+    investigationRuns:countUnique(f.investigation_runs),
+    firstSeen:dateValue(f.first_seen), lastSeen:dateValue(f.last_seen),
+    revision:Number.isSafeInteger(f.revision) && f.revision>=0 ? f.revision : undefined,
+    mergedCount:countUnique(f.merged_finding_ids),
+  };
+}
+export function candidateFindings(findings,cfg) {
+  return findings.filter(f=>f.kind!=="unknown" && f.nativeOccurrences>=cfg.candidateMinOccurrences &&
+    f.investigationRuns>=cfg.candidateMinRuns).slice(0,100).map(f=>({
+      id:f.id, investigationId:f.investigationId, kind:f.kind,
+      occurrences:f.nativeOccurrences, investigationRuns:f.investigationRuns,
+      revision:f.revision,lastSeen:f.lastSeen,approved:cfg.approved.has(f.id)
+    }));
+}
+export function extractFindings(payload, investigationId, cfg, now = Date.now(), {ignoreApproval=false} = {}) {
   if (!payload || !Array.isArray(payload.findings)) throw new Error("Invalid Lens response");
   const ranks = {critical: 0, high: 1, medium: 2, low: 3};
   return payload.findings.flatMap(f => {
     if (!f || typeof f.id !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(f.id) || f.status !== "open" || typeof f.suggestion !== "string") return [];
-    if (!cfg.allowOpenFindings && !cfg.approved.has(f.id)) return [];
+    if (!ignoreApproval && !cfg.allowOpenFindings && !cfg.approved.has(f.id)) return [];
+    const meta = findingMetadata(f);
+    if (meta.kind !== "unknown" && !cfg.findingKinds.has(meta.kind)) return [];
+    if (meta.lastSeen !== undefined && (meta.lastSeen > now + 300000 || now-meta.lastSeen >= cfg.maxFindingAge)) return [];
     const suggestion = f.suggestion.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, " ").replace(/\s+/g, " ").trim();
     if (!suggestion || suggestion.length > cfg.maxSuggestionChars) return [];
-    return [{ id: f.id, investigationId, suggestion, rank: Object.hasOwn(ranks,f.priority) ? ranks[f.priority] : 4 }];
+    return [{ id: f.id, investigationId, suggestion, rank: Object.hasOwn(ranks,f.priority) ? ranks[f.priority] : 4, ...meta }];
   });
 }
 
 // Match only Lens's structured agent/service selectors, never free-form titles.
 const codingClients = new Set(["opencode", "openchamber"]);
-export function extractDiscoveredFindings(payload, cfg) {
+export function extractDiscoveredFindings(payload, cfg, now = Date.now(), options) {
   if (!payload || !Array.isArray(payload.lenses)) throw new Error("Invalid Lens list response");
   const explicit = new Set(cfg.investigations.map(i => i.id));
   const result = [];
@@ -113,7 +143,7 @@ export function extractDiscoveredFindings(payload, cfg) {
     const selectors = [agent, service].filter(Boolean);
     if (!selectors.length || !selectors.every(value => codingClients.has(value))) continue;
     if (!Array.isArray(lens.findings)) continue;
-    result.push(...extractFindings(lens, lens.id, cfg));
+    result.push(...extractFindings(lens, lens.id, cfg, now, options));
   }
   return result;
 }
@@ -156,16 +186,16 @@ export function observe(findings, history, clock, window) {
   const next = [...records.values()].sort((a,b)=>b.at-a.at || a.identity.localeCompare(b.identity)).slice(0,2000);
   const counts = new Map();
   for (const r of next) counts.set(r.fingerprint,(counts.get(r.fingerprint) ?? 0)+1);
-  return { history:next, findings:findings.map(f=>({...f,occurrences:counts.get(hash(f.suggestion.toLowerCase())) ?? 1})) };
+  return { history:next, findings:findings.map(f=>({...f,occurrences:Math.max(f.nativeOccurrences ?? 0, counts.get(hash(f.suggestion.toLowerCase())) ?? 1)})) };
 }
 
-export function createFeedback(cfg, {fetchImpl = globalThis.fetch, now = Date.now, key, storage, warn = () => {}}) {
+export function createFeedback(cfg, {fetchImpl = globalThis.fetch, now = Date.now, key, storage, diagnostics, warn = () => {}}) {
   const cache = new Map();
   const histories = new Map();
   // Partition durable state by endpoint, credential and filtering policy.
   // Never write the actual credential, prompts, evidence, or traces.
   const namespace = hash([cfg.baseUrl,key,cfg.investigations,cfg.autoDiscover,cfg.allowGlobalDiscovery,
-    [...cfg.approved].sort(),cfg.allowOpenFindings,cfg.maxSuggestionChars,cfg.recurrenceWindow]);
+    [...cfg.approved].sort(),cfg.allowOpenFindings,cfg.maxSuggestionChars,cfg.recurrenceWindow,[...cfg.findingKinds].sort(),cfg.maxFindingAge]);
   const storageKey = source => "feedback/v1/" + namespace + "/" + hash(source);
   async function readState(source) {
     try { return await storage?.get(storageKey(source)); }
@@ -188,12 +218,15 @@ export function createFeedback(cfg, {fetchImpl = globalThis.fetch, now = Date.no
           redirect: "error", signal: AbortSignal.timeout(cfg.timeout)
         });
         if (!resp.ok) {
+          diagnostics?.source(cacheKey,{status:"http-error",httpStatus:resp.status});
           retryable = resp.status === 429 || (resp.status >= 500 && resp.status <= 599);
           throw new Error("Lens HTTP error");
         }
         retryable = false; // malformed response must not restore stale data
         const data = await resp.json();
-        const findings = extract(data).slice(0,2000);
+        const allEligible = extract(data,{ignoreApproval:true}).slice(0,2000);
+        const findings = allEligible.filter(f=>cfg.allowOpenFindings || cfg.approved.has(f.id));
+        diagnostics?.source(cacheKey,{status:"ok",lastSuccess:now(),eligible:allEligible.length,approved:allEligible.filter(f=>cfg.approved.has(f.id)).length,usable:findings.length,candidates:candidateFindings(allEligible,cfg)});
         saved = await readState(cacheKey);
         const observed = observe(findings,histories.get(cacheKey) ?? saved?.history,now(),cfg.recurrenceWindow);
         histories.set(cacheKey,observed.history);
@@ -212,7 +245,7 @@ export function createFeedback(cfg, {fetchImpl = globalThis.fetch, now = Date.no
             // Revalidate stored data and current approval; do not extend expiry.
             findings = s.findings.slice(0,100).flatMap(f => {
               if (!f || !cfg.approved.has(f.id) || typeof f.investigationId !== "string") return [];
-              return extractFindings({findings:[{id:f.id,status:"open",suggestion:f.suggestion,priority:"low"}]},f.investigationId,cfg);
+              return extractFindings({findings:[{id:f.id,status:"open",suggestion:f.suggestion,priority:"low",kind:f.kind,last_seen:Number.isFinite(f.lastSeen)?new Date(f.lastSeen).toISOString():undefined}]},f.investigationId,cfg,now());
             });
           }
         } else if (!retryable && cfg.persistentCache) {
@@ -220,6 +253,7 @@ export function createFeedback(cfg, {fetchImpl = globalThis.fetch, now = Date.no
           await writeState(cacheKey,{history:saved?.history ?? []});
         }
         cache.set(cacheKey, {findings, hardExpires, expires: Math.min(hardExpires,now() + Math.min(cfg.ttl,60000))});
+        diagnostics?.failure(cacheKey,findings.length,now());
         warn("Lens findings unavailable; using only eligible offline feedback, if configured.");
         return findings;
       }
@@ -229,16 +263,18 @@ export function createFeedback(cfg, {fetchImpl = globalThis.fetch, now = Date.no
   }
   async function snapshotFor(agent, project) {
     const ids = cfg.investigations.filter(i => matches(i,agent,project)).map(i=>i.id);
-    const requests = ids.map(id => load("id:" + id, "/lens/" + encodeURIComponent(id), data => extractFindings(data, id, cfg)));
-    if (cfg.autoDiscover && cfg.allowGlobalDiscovery) requests.push(load("discovery", "/lens", data => extractDiscoveredFindings(data, cfg)));
+    const requests = ids.map(id => load("id:" + id, "/lens/" + encodeURIComponent(id), (data,options) => extractFindings(data, id, cfg, now(),options)));
+    if (cfg.autoDiscover && cfg.allowGlobalDiscovery) requests.push(load("discovery", "/lens", (data,options) => extractDiscoveredFindings(data, cfg, now(),options)));
     const eligible = cfg.validatedKnowledge.filter(i=>matches(i,agent,project) &&
       (!i.reviewUntil || now() < Date.parse(i.reviewUntil)+86400000));
     const durable = eligible.flatMap(i=>
       extractFindings({findings:[{id:i.id,status:"open",suggestion:i.suggestion,priority:"critical"}]},"validated", {...cfg,allowOpenFindings:true}));
-    const findings = (await Promise.all(requests)).flat();
+    const findings = (await Promise.all(requests)).flat().filter(f=>f.lastSeen===undefined || now()-f.lastSeen<cfg.maxFindingAge);
     const sources = [...ids.map(id=>"id:"+id), ...(cfg.autoDiscover && cfg.allowGlobalDiscovery ? ["discovery"] : [])];
     const hardExpires = Math.min(Infinity,...sources.map(source=>cache.get(source)?.hardExpires ?? Infinity),
-      ...eligible.map(i=>i.reviewUntil ? Date.parse(i.reviewUntil)+86400000 : Infinity));
+      ...eligible.map(i=>i.reviewUntil ? Date.parse(i.reviewUntil)+86400000 : Infinity),
+      ...findings.map(f=>f.lastSeen===undefined ? Infinity : f.lastSeen+cfg.maxFindingAge));
+    diagnostics?.selection({usable:findings.length,validated:durable.length,recurring:findings.filter(f=>(f.occurrences??1)>1).length});
     return {text:renderAdvice([...durable,...findings],cfg),hardExpires};
   }
   async function adviceFor(agent,project) { return (await snapshotFor(agent,project)).text; }
@@ -292,7 +328,10 @@ export async function setupFeedback(ctx, {env = process.env, fetchImpl = globalT
     warn("Missing Lens API key; feedback disabled.");
     return;
   }
-  const service = createFeedback(cfg, {key, fetchImpl, now, warn, storage:ctx.storage});
+  const diagnostics = cfg.diagnostics ? createDiagnostics({env,now,warn}) : undefined;
+  diagnostics?.setup({version:"0.5.0",storageAvailable:typeof ctx.storage?.get==="function" && typeof ctx.storage?.set==="function",persistentCache:cfg.persistentCache,stableTurns:cfg.stableTurns,cacheTtlSeconds:cfg.ttl/1000});
+  await diagnostics?.flush();
+  const service = createFeedback(cfg, {key, fetchImpl, now, warn, storage:ctx.storage,diagnostics});
   const adviceForTurn = createTurnFeedback(service,cfg,now);
   const scoped = [...cfg.investigations,...cfg.validatedKnowledge].some(i=>i.projects);
   if (cfg.stableTurns) await ctx.session.hook("prompt", event => {
@@ -307,7 +346,11 @@ export async function setupFeedback(ctx, {env = process.env, fetchImpl = globalT
       }
       const advice = await adviceForTurn(event,project);
       if (advice && !event.system.some(p => p.type === "text" && p.text === advice)) event.system.push({type:"text", text:advice});
+      diagnostics?.context({injected:Boolean(advice),characters:advice.length,projectResolved:scoped ? Boolean(project) : null});
+      await diagnostics?.flush();
     } catch {
+      diagnostics?.context({injected:false,hookError:true});
+      await diagnostics?.flush();
       warn("Feedback hook failed; continuing without feedback.");
     }
   });

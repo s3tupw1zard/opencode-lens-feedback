@@ -87,6 +87,20 @@ Validated knowledge is explicitly curated by the operator in this file, not gene
 
 The optional persistent cache stores at most 100 explicitly approved filtered suggestions per source in OpenCode plugin storage; no raw traces or credentials are written. It is disabled by default. It can be used after network errors, 429 or 5xx for at most 24 hours after the last successful fetch. A successful empty response or authorization/non-retryable failure replaces/invalidates cached suggestions. Expired snapshots are not injected. Storage is partitioned by endpoint, credential fingerprint and policy; changing configuration may leave old inactive keys in OpenCode storage. Storage access failures do not block the agent. Offline advice can be stale and cannot reflect revocations made during an outage.
 
+### Native Lens metadata and diagnostics (v0.5)
+
+Lens findings can include kind (issue or pattern), occurrences, investigation_runs, first_seen, last_seen, revision and merged_finding_ids. The plugin uses distinct native occurrence counts alongside its local exact-text history (maximum, not sum), and prioritizes recurring findings within their priority. Raw occurrence IDs, evidence, trace content, descriptions and merged IDs are not retained or injected. Empty suggestions remain excluded. Both positive patterns and issues are allowed by default; findings older than 90 days by last_seen are excluded, with legacy records without timestamps remaining compatible. This is eligibility filtering, not deletion in Lens.
+
+A finding with at least two distinct occurrences and two distinct investigation runs is a **review candidate**, not validated knowledge. Candidate IDs and counts are exposed in diagnostics even in manual approval mode; they never bypass approval. Review the finding in Lens and add a suitably generalized recommendation to validatedKnowledge manually. No model calls, embeddings, automatic writes to Lens or inferred project/agent attribution. Actual Lens evidence carries execution/span IDs, not trustworthy project or agent IDs; explicit scope remains necessary.
+
+Enable `"diagnostics": true` and restart the service. Run a normal session, then inspect:
+
+```sh
+jq . "${XDG_STATE_HOME:-$HOME/.local/state}/opencode-lens-feedback/diagnostics.json"
+```
+
+This opt-in atomic 0600 snapshot records fetch status, HTTP status on failures, eligible/approved/usable counts, review candidate IDs, recurrence counts, configured cache settings, storage availability and recent context injection state. It contains no suggestion text, raw trace content, keys or project IDs. Updated during activity (at most once per five seconds, no timer); run another turn to refresh if needed. It is not a trace export or a history log. Delete the file after debugging if desired. Candidate lists are capped per source; source keys identify discovery or explicitly configured investigation IDs. A diagnostic snapshot may be overwritten if multiple plugin instances share the same state directory.
+
 ## Options
 
 | Option | Default | Meaning |
@@ -110,6 +124,11 @@ The optional persistent cache stores at most 100 explicitly approved filtered su
 | validatedKnowledge | [] | Up to 100 manually reviewed advisory entries with optional project/agent scopes and reviewUntil |
 | persistentCache | false | Enable durable offline snapshot of approved findings only |
 | offlineTtlSeconds | 86400 | Maximum offline age, 60–86400 seconds |
+| findingKinds | ["issue","pattern"] | Eligible native finding types; legacy missing kind remains supported |
+| maxFindingAgeDays | 90 | Exclude findings with older last_seen (1–180 days) |
+| candidateMinRuns | 2 | Distinct investigation runs for review candidate (2–20) |
+| candidateMinOccurrences | 2 | Distinct native occurrences for review candidate (2–100) |
+| diagnostics | false | Enable local redacted diagnostic snapshot |
 | allowInsecureHttp | false | Explicitly permit non-loopback HTTP; not recommended |
 
 ## Runtime
